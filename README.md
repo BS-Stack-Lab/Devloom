@@ -60,7 +60,7 @@ The exact runtime overlay sets `nameShort`/`nameLong` to Devloom IDE, `applicati
 - `Devloom: Restart Local Bridge` explicitly stops the old child before starting a new generation.
 - `Devloom: Stop Local Bridge` waits for shutdown and reaps the owned child.
 
-The Devloom output channel reports lifecycle results without payloads. A crashed helper rejects outstanding requests; explicit restart recovers without replay. Deactivation waits for stop. The installed bootstrap requires the launcher-provided canonical `DEVLOOM_APP_ROOT`, validates its pinned source identity and installed provenance, and resolves only the fixed crate build helper under that root. Invalid explicit roots fail; there is no opened-workspace or PATH fallback. Disposable development/test hosts retain their exact source-extension fallback. No workspace executable, network, login, cloud or mobile integration is added.
+The Devloom output channel reports lifecycle results without payloads. A crashed helper rejects outstanding requests; explicit restart recovers without replay. Deactivation waits for stop. The installed bootstrap requires the launcher-provided canonical `DEVLOOM_APP_ROOT`, validates its pinned source identity and installed provenance, and resolves only the fixed crate build helper under that root. Invalid explicit roots fail; there is no opened-workspace or PATH fallback. Disposable development/test hosts retain their exact source-extension fallback. No workspace executable, login UI, cloud or mobile integration is added. GitHub token lifecycle is limited to the internal service described below.
 
 The private JSON-RPC profile uses bounded Content-Length frames, 64 KiB bodies, 1024 byte headers, 8192 byte echo strings and at most 16 pending requests. Cancellation and timeouts settle once. Invalid transport data closes the connection. Stop first requests shutdown, then closes stdin and escalates TERM/KILL within deadlines. Parent death closes the helper's stdin, including during a partial frame.
 
@@ -68,7 +68,7 @@ The private JSON-RPC profile uses bounded Content-Length frames, 64 KiB bodies, 
 
 A source/tool mismatch from `check` requires restoring the recorded checkout and tool versions. Do not change the immutable pin to make checks pass. A missing helper requires the Cargo build above. Build or host failures are failures until rerun successfully; inspect the raw log and structured result, including process IDs and application name. Fake child tests validate failure handling separately from the actual Rust boundary.
 
-This P0 does not include account integration, Marketplace access, a production update service, packaging, signing, cross-platform validation or a full redistribution license/BOM gate.
+This P0 does not include live account login, Marketplace access, a production update service, packaging, signing, cross-platform validation or a full redistribution license/BOM gate.
 
 ## Local Git foundation
 
@@ -210,3 +210,22 @@ The Code - OSS MIT source license, branded-binary terms, Marketplace access and 
 redistribution permissions remain separate.
 The existing source mapping gate remains `not-passed`; this comparison certifies neither full parity
 nor whole P0 acceptance, licensing approval or unexecuted GitHub account workflows.
+
+## GitHub token storage and lifecycle
+
+`Devloom: Diagnose GitHub Token Storage` reports metadata and safe guidance. Account authorization UI is separate work; there is no token-argument or token-returning command. The internal service accepts identity-validated device-flow credentials for `github.com`, separated by public Client ID and immutable numeric account ID. Git credentials, askpass and the Rust bridge remain unchanged. No Client Secret is collected or bundled.
+
+Authentication requires actual native persisted SecretStorage with encryption and macOS Keychain. Unknown, in-memory, plaintext and other-platform providers refuse every auth operation; there is no plaintext or session fallback. One complete access/refresh pair is validated, written as one SecretStorage value and read back before a nonsecret journal binds its revision/digest. SecretStorage completion does not promise database fsync or a power-loss transaction. A pending refresh, rolled-back database value or unmatched journal refuses use and requires authorization again.
+
+One window exclusively owns authentication per native APPLICATION storage root, shared across user profiles. Followers refuse reads, imports, refresh and logout; use the owner window or close it cleanly before another window takes ownership. Independent user-data roots remain separate. Clean deactivation releases verified ownership only after operations settle; uncertain ownership, pending writes or storage failures preserve the lock. There is no PID/timeout reclaim or automatic repair. After an abnormal exit, inspect the processes and `devloom-auth-v1` ownership/journal under the native default global storage directory before manual recovery. Do not delete files merely because a recorded process appears absent.
+
+Access expiry uses a 60-second safety margin. Refresh rotates both tokens once; concurrent consumers share that request. Cancelling all consumers, logout, account switching and reported local revocation fence late responses. An ambiguous refresh is never replayed and the old pair is never restored. Logout commits a durable nonsecret tombstone before deleting the secret. This local invalidation does not delete GitHub's remote authorization grant.
+
+Production refresh uses only the fixed GitHub HTTPS endpoint with normal TLS verification, a 10-second deadline and a 32-KiB response bound. It has no endpoint, proxy, CA or Client Secret override. Tests inject a separate transport at construction and never send synthetic credentials to GitHub.
+
+```sh
+pnpm run test:githubAuthUnit
+DEVLOOM_EVIDENCE_DIR=/absolute/external/evidence pnpm run test:githubAuth
+```
+
+The unit command builds first. The native command requires the pinned upstream build and creates fresh external evidence, a short private temporary root and nonce-owned profiles. It distinguishes actual ExtensionHost checks from an ordinary installed synthetic companion's clean quit/reopen, native window/profile contention and an actual in-memory-provider refusal. The companion uses the production modules in its own extension secret namespace; it does not establish a live bootstrap account. Fixture logs and native storage bytes are scanned with memory-generated canaries. Only proven owned resources are cleaned after confirmed native exit; ambiguous resources are preserved and reported. Real GitHub account authorization, account identity and repository permission checks remain unverified here.

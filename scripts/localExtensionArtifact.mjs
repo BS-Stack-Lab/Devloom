@@ -101,7 +101,19 @@ export function bootstrapPayload(root) {
   return {
     manifest,
     files: Object.fromEntries(
-      ['extension', 'appRoot', 'localGit', 'bridgeClient', 'framing', 'protocol'].map((name) => [
+      [
+        'extension',
+        'appRoot',
+        'localGit',
+        'bridgeClient',
+        'framing',
+        'protocol',
+        'githubIdentity',
+        'githubVault',
+        'githubAuth',
+        'githubRefresh',
+        'githubJournal',
+      ].map((name) => [
         `dist/${name}.js`,
         join(root, `extensions/devloom-bootstrap/dist/${name}.js`),
       ]),

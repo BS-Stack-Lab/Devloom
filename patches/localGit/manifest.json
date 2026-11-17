@@ -9,6 +9,10 @@
     {
       "path": "patches/localGit/native-git.patch",
       "sha256": "14ec7c0f54d477aa7e22672168c34abc4426a5865ccc5f194b07f4e6f838e3a3"
+    },
+    {
+      "path": "patches/localGit/native-auth-storage.patch",
+      "sha256": "917ea4121e896b2d93e4bd82cc9eccd48c7f0f5d81b2afb7d626a3108cbe3578"
     }
   ],
   "files": [
@@ -51,6 +55,11 @@
       "path": "src/vs/editor/browser/widget/diffEditor/features/gutterFeature.ts",
       "before": "23ce6ba202b72c706491f4e43d1aca3362cf38e4871bd7a3803b42ec7ed2cf94",
       "after": "4b50611aeb250623c6e96765f2594a2b93f0e4cd06e1bf774a57f618cfd0f9f4"
+    },
+    {
+      "path": "src/vs/workbench/electron-browser/desktop.contribution.ts",
+      "before": "35f26aa6eb7c8e9820d788f83ca7d8597c042b12f03a21d02456c04f55b69c62",
+      "after": "590e00341ef1ebcfff7651572b4a33a0cc317f9cf9bf9f19439fec9a714dac1d"
     }
   ]
 }

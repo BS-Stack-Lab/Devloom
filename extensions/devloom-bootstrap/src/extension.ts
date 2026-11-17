@@ -2,9 +2,25 @@ import * as vscode from 'vscode';
 import { resolveApplicationHelper } from './appRoot';
 import { registerLocalGit } from './localGit';
 import { BridgeClient } from './bridgeClient';
+import { GithubVault } from './githubVault';
+import { GithubAuth } from './githubAuth';
+let auth: GithubAuth | undefined;
 let bridge: BridgeClient | undefined;
 export function activate(context: vscode.ExtensionContext) {
   registerLocalGit(context);
+  auth = new GithubAuth(
+    new GithubVault(context.secrets, async () =>
+      vscode.commands.executeCommand('_devloom.authStorageCapability'),
+    ),
+  );
+  const authentication = auth;
+  context.subscriptions.push(
+    vscode.commands.registerCommand('devloom.diagnoseGithubTokenStorage', async () => {
+      const result = await authentication.diagnose();
+      vscode.window.showInformationMessage(result.guidance);
+      return result;
+    }),
+  );
   bridge = new BridgeClient(
     resolveApplicationHelper(
       context.extensionPath,
@@ -42,6 +58,8 @@ export function activate(context: vscode.ExtensionContext) {
   return { client };
 }
 export async function deactivate(): Promise<void> {
+  await auth?.close();
+  auth = undefined;
   await bridge?.stop();
   bridge = undefined;
 }
