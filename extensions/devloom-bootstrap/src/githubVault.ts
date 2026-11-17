@@ -54,6 +54,7 @@ export class GithubVault {
         .then(async () => {
           for (;;) {
             await this.mutation;
+            if (this.mutation) continue;
             const version = this.changeVersion;
             const raw = await this.secrets.get(key);
             if (version !== this.changeVersion || this.mutation) continue;

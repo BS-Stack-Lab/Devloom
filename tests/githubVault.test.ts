@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { GithubAuth } from '../extensions/devloom-bootstrap/src/githubAuth';
 import { GithubVault, SecretStore } from '../extensions/devloom-bootstrap/src/githubVault';
 import {
   accountKey,
@@ -308,3 +309,68 @@ for (const deletion of [false, true])
       await f.cleanup();
     }
   });
+
+test('event wait gap cannot read prior own value after a new mutation begins', async () => {
+  const f = await setup();
+  let listener!: (event: { key: string }) => void;
+  let release!: () => void;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  let pause = false,
+    readDuringMutation = false;
+  const prior = JSON.stringify(record);
+  const vault = new GithubVault(
+    {
+      ...f.secrets,
+      onDidChange(fn) {
+        listener = fn;
+        return { dispose() {} };
+      },
+      async store(key, value) {
+        f.values.set(key, value);
+      },
+      async get(key) {
+        const value = f.values.get(key);
+        if (pause && value === prior) {
+          pause = false;
+          readDuringMutation = !!internals.mutation;
+          await gate;
+        }
+        return value;
+      },
+    },
+    f.capability,
+  );
+  const internals = vault as unknown as { mutation?: Promise<void>; events: Promise<void> };
+  const auth = new GithubAuth(
+    vault,
+    async () => {
+      throw new Error('Unexpected synthetic dispatch');
+    },
+    () => 100000,
+  );
+  let saving: Promise<void> | undefined;
+  try {
+    await auth.importCredentials(record);
+    const next = { ...record, revision: 2, accessToken: 'nextMemoryCanary' };
+    await vault.mark(who, 'pending-refresh', 2);
+    pause = true;
+    listener({ key: accountKey(who) });
+    queueMicrotask(() => {
+      saving = vault.save(next, () => {});
+      saving.then(release, release);
+    });
+    await new Promise((done) => setImmediate(done));
+    await saving;
+    await internals.events;
+    assert.equal(readDuringMutation, false);
+    await vault.verify();
+    assert.deepEqual(await vault.load(who), next);
+  } finally {
+    release();
+    await saving;
+    await auth.close();
+    await f.cleanup();
+  }
+});
