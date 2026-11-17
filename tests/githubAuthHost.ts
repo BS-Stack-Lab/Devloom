@@ -7,6 +7,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ActiveRecord,
+  digest,
   identity,
   AuthError,
 } from '../extensions/devloom-bootstrap/src/githubIdentity';
@@ -55,7 +56,106 @@ export async function hostCases(
     entered!: () => void;
   let started = Promise.resolve();
   const capability = async () => vscode.commands.executeCommand('_devloom.authStorageCapability');
-  const vault = new GithubVault(context.secrets, capability);
+  const observations: Record<string, string | number | boolean>[] = [];
+  const own = new Map<string, { last?: string; prior?: string; seq: number }>();
+  let sequence = 0;
+  const observe = (stage: string, fields: Record<string, number | boolean> = {}) => {
+    observations.push({ stage, sequence: ++sequence, at: performance.now(), ...fields });
+    if (observations.length > 128) observations.shift();
+  };
+  const state = (key: string) => {
+    const current = vault as unknown as {
+      changeVersion: number;
+      mutation?: Promise<void>;
+      fence: boolean;
+      identities: Map<string, string | undefined>;
+    };
+    return {
+      epoch: current.changeVersion,
+      mutation: !!current.mutation,
+      fence: current.fence,
+      expected: current.identities.get(key),
+    };
+  };
+  const completedOwn = (key: string, last: string | undefined) => {
+    const previous = own.get(key);
+    if (previous || own.size < 128)
+      own.set(key, { last, prior: previous?.last, seq: (previous?.seq ?? 0) + 1 });
+  };
+  const vault = new GithubVault(
+    {
+      get(key) {
+        const before = state(key);
+        observe('get-start', {
+          epoch: before.epoch,
+          mutation: before.mutation,
+          fence: before.fence,
+        });
+        const pending = context.secrets.get(key);
+        pending.then(
+          (raw) => {
+            const after = state(key),
+              stored = own.get(key);
+            observe('get-end', {
+              epoch: after.epoch,
+              mutation: after.mutation,
+              fence: after.fence,
+              epochChanged: before.epoch !== after.epoch,
+              expectedDigestChangedDuringGet: before.expected !== after.expected,
+              rawUndefined: raw === undefined,
+              ownKnown: !!stored,
+              ownSequence: stored?.seq ?? 0,
+              rawMatchesLastCompletedStore: !!stored && raw === stored.last,
+              rawMatchesPriorOwnValue: !!stored && raw === stored.prior,
+              expectedMatchesLastCompletedStore:
+                !!stored &&
+                after.expected === (stored.last === undefined ? undefined : digest(stored.last)),
+              rawMatchesExpected: (raw === undefined ? undefined : digest(raw)) === after.expected,
+            });
+          },
+          () => observe('get-failed'),
+        );
+        return pending;
+      },
+      store(key, value) {
+        observe('store-start', { ownSequence: own.get(key)?.seq ?? 0 });
+        const pending = context.secrets.store(key, value);
+        pending.then(
+          () => {
+            completedOwn(key, value);
+            observe('store-complete', { ownSequence: own.get(key)?.seq ?? 0 });
+          },
+          () => observe('store-failed'),
+        );
+        return pending;
+      },
+      delete(key) {
+        observe('delete-start', { ownSequence: own.get(key)?.seq ?? 0 });
+        const pending = context.secrets.delete(key);
+        pending.then(
+          () => {
+            completedOwn(key, undefined);
+            observe('delete-complete', { ownSequence: own.get(key)?.seq ?? 0 });
+          },
+          () => observe('delete-failed'),
+        );
+        return pending;
+      },
+      onDidChange(listener) {
+        return context.secrets.onDidChange((event) => {
+          const current = state(event.key);
+          observe('change', {
+            epoch: current.epoch,
+            mutation: current.mutation,
+            fence: current.fence,
+            ownSequence: own.get(event.key)?.seq ?? 0,
+          });
+          listener(event);
+        });
+      },
+    },
+    capability,
+  );
   const auth = new GithubAuth(
     vault,
     async () => {
@@ -85,19 +185,35 @@ export async function hostCases(
       entered = done;
     });
   };
+  const dispatched = (requests: Promise<unknown>[]) =>
+    Promise.race([
+      started,
+      ...requests.map((request) =>
+        request.then(() => {
+          throw new Error('Request settled before dispatch');
+        }),
+      ),
+    ]);
   try {
     nativeMetadata = await capability();
     const diagnostic = await auth.diagnose();
     diagnosticCode = diagnostic.code;
     progress(diagnostic.code);
     assert.equal(diagnostic.code, 'secure-storage-available');
+    phase = 'own-update-consistency';
+    for (let index = 0; index < 12; index++) {
+      now += 1;
+      await auth.importCredentials(initial(nonce, now));
+      assert.ok((await auth.access(fixtureIdentity)) === synthetic(nonce, 'access'));
+    }
+    completed.push('native-own-update-event-consistency');
     phase = 'rotation';
     await auth.importCredentials(initial(nonce, now));
     now += 70000;
     hold();
     const a = auth.access(fixtureIdentity),
       b = auth.access(fixtureIdentity);
-    await started;
+    await dispatched([a, b]);
     assert.equal(calls, 1);
     release(response(nonce));
     const pair = await Promise.all([a, b]);
@@ -112,9 +228,10 @@ export async function hostCases(
     now += 70000;
     hold();
     const abort = new AbortController();
-    const cancelled = assert.rejects(auth.access(fixtureIdentity, abort.signal), AuthError),
+    const rawCancel = auth.access(fixtureIdentity, abort.signal);
+    const cancelled = assert.rejects(rawCancel, AuthError),
       remaining = auth.access(fixtureIdentity);
-    await started;
+    await dispatched([rawCancel, remaining]);
     abort.abort();
     await cancelled;
     release(response(nonce));
@@ -124,8 +241,9 @@ export async function hostCases(
     await auth.importCredentials(initial(nonce, now));
     now += 70000;
     hold();
-    const pending = assert.rejects(auth.access(fixtureIdentity), AuthError);
-    await started;
+    const rawLogout = auth.access(fixtureIdentity);
+    const pending = assert.rejects(rawLogout, AuthError);
+    await dispatched([rawLogout]);
     await auth.logout(fixtureIdentity);
     release(response(nonce));
     await pending;
@@ -154,8 +272,9 @@ export async function hostCases(
     now += 70000;
     hold();
     const all = new AbortController(),
-      lost = assert.rejects(auth.access(fixtureIdentity, all.signal), AuthError);
-    await started;
+      rawAll = auth.access(fixtureIdentity, all.signal),
+      lost = assert.rejects(rawAll, AuthError);
+    await dispatched([rawAll]);
     all.abort();
     await lost;
     release(response(nonce));
@@ -233,6 +352,12 @@ export async function hostCases(
     progress('pass');
     return completed;
   } catch (error) {
+    while (Buffer.byteLength(JSON.stringify(observations)) > 60000) observations.shift();
+    writeFileSync(
+      join(fixture.channel, 'host-storage-observation.json'),
+      JSON.stringify({ schema: 1, phase, observations }),
+      { flag: 'wx', mode: 0o600 },
+    );
     progress(error instanceof AuthError ? error.code : 'assertion-failed');
     throw new Error('Native fixture case failed');
   } finally {
