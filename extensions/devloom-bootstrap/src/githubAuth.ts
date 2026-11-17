@@ -48,37 +48,50 @@ export class GithubAuth {
     return this.generations.get(key) ?? 0;
   }
   private assertCurrent(key: string, generation: number) {
-    if (this.closed || this.generation(key) !== generation) fail('cancelled');
+    if (
+      this.closed ||
+      this.generation(key) !== generation ||
+      (this.active && accountKey(this.active) !== key)
+    )
+      fail('cancelled');
   }
-  private fence(who: Identity) {
-    const key = accountKey(who);
+  private fence(key: string) {
     this.generations.set(key, this.generation(key) + 1);
     this.flights.get(key)?.controller.abort();
   }
   async importCredentials(record: ActiveRecord): Promise<void> {
     const who = identity(record.identity),
-      parsed = parseRecord(JSON.stringify(record), who);
+      key = accountKey(who);
+    this.assertCurrent(key, this.generation(key));
+    const parsed = parseRecord(JSON.stringify(record), who);
     if (parsed.state !== 'active' || !usable(parsed, this.now())) fail();
-    this.fence(who);
-    const key = accountKey(who),
-      generation = this.generation(key);
-    return this.serial(async () => {
+    this.fence(accountKey(who));
+    const generation = this.generation(key);
+    await this.serial(async () => {
       this.assertCurrent(key, generation);
       await this.vault.verify();
+      this.assertCurrent(key, generation);
       await this.vault.mark(who, 'pending-refresh', parsed.revision);
       this.assertCurrent(key, generation);
       await this.vault.save(parsed, () => this.assertCurrent(key, generation));
     });
+    this.assertCurrent(key, generation);
   }
   selectAccount(value: Identity) {
-    const who = identity(value);
-    if (this.active && accountKey(this.active) !== accountKey(who)) this.fence(this.active);
+    const who = identity(value),
+      key = accountKey(who);
+    if (!this.active || accountKey(this.active) !== key) {
+      const known = new Set([...this.generations.keys(), ...this.flights.keys()]);
+      for (const previous of known) if (previous !== key) this.fence(previous);
+    }
     this.active = who;
   }
   access(value: Identity, signal?: AbortSignal): Promise<string> {
     const who = identity(value),
       key = accountKey(who);
-    if (this.closed || signal?.aborted) return Promise.reject(new AuthError('cancelled'));
+    if (this.closed || signal?.aborted || (this.active && accountKey(this.active) !== key))
+      return Promise.reject(new AuthError('cancelled'));
+    if (!this.generations.has(key)) this.generations.set(key, 0);
     let flight = this.flights.get(key);
     if (flight?.controller.signal.aborted) return Promise.reject(new AuthError('reauth-required'));
     if (!flight) {
@@ -102,6 +115,13 @@ export class GithubAuth {
       let settled = false;
       const finish = (error?: unknown, token?: string) => {
         if (settled) return;
+        if (!error) {
+          try {
+            this.assertCurrent(key, current.generation);
+          } catch (currentError) {
+            error = currentError;
+          }
+        }
         settled = true;
         signal?.removeEventListener('abort', abort);
         current.consumers--;
@@ -110,7 +130,7 @@ export class GithubAuth {
       };
       const abort = () => {
         finish(new AuthError('cancelled'));
-        if (current.consumers === 0) this.fence(who);
+        if (current.consumers === 0) this.fence(accountKey(who));
       };
       signal?.addEventListener('abort', abort, { once: true });
       current.promise.then(
@@ -195,7 +215,7 @@ export class GithubAuth {
   }
   private invalidate(value: Identity, state: 'signed-out' | 'reauth'): Promise<void> {
     const who = identity(value);
-    this.fence(who);
+    this.fence(accountKey(who));
     const revision = this.generation(accountKey(who)) + 1;
     return this.serial(async () => {
       if (this.closed) fail('cancelled');

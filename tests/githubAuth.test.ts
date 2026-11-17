@@ -64,7 +64,7 @@ async function setup(transport: RefreshTransport) {
       };
     },
   };
-  const vault = new GithubVault(secrets, async () => ({
+  const capability = async () => ({
     schema: 1,
     contract: 1,
     type: 'persisted',
@@ -72,10 +72,12 @@ async function setup(transport: RefreshTransport) {
     provider: 'keychain_access',
     platform: 'darwin',
     globalStorageHome: root,
-  }));
+  });
+  const vault = new GithubVault(secrets, capability);
   const auth = new GithubAuth(vault, transport, () => clock);
   return {
     auth,
+    capability,
     values,
     root,
     secrets,
@@ -384,5 +386,152 @@ test('HTTPS transport rejects redirects, size/content failures and cancellation 
     assert.equal(dispatches, 7);
   } finally {
     https.request = original;
+  }
+});
+
+test('selected B refuses fresh A access and late A import before writes or fencing', async () => {
+  const f = await setup(async () => response);
+  try {
+    await f.auth.importCredentials(credentials());
+    f.auth.selectAccount(who);
+    f.auth.selectAccount({ ...who, accountId: '13' });
+    const generations = f.auth as unknown as { generations: Map<string, number> };
+    const generation = generations.generations.get(accountKey(who));
+    const writes = f.writes(),
+      prior = f.values.get(accountKey(who));
+    await assert.rejects(f.auth.access(who), { code: 'cancelled' });
+    await assert.rejects(f.auth.importCredentials(credentials()), { code: 'cancelled' });
+    assert.equal(generations.generations.get(accountKey(who)), generation);
+    assert.equal(f.writes(), writes);
+    assert.ok(f.values.get(accountKey(who)) === prior);
+  } finally {
+    await f.cleanup();
+  }
+});
+test('mismatched import is refused independently before touching persisted A', async () => {
+  const f = await setup(async () => response);
+  try {
+    await f.auth.importCredentials(credentials());
+    f.auth.selectAccount({ ...who, accountId: '13' });
+    const generations = f.auth as unknown as { generations: Map<string, number> };
+    const generation = generations.generations.get(accountKey(who));
+    const writes = f.writes(),
+      prior = f.values.get(accountKey(who));
+    await assert.rejects(f.auth.importCredentials(credentials()), { code: 'cancelled' });
+    assert.equal(generations.generations.get(accountKey(who)), generation);
+    assert.equal(f.writes(), writes);
+    assert.ok(f.values.get(accountKey(who)) === prior);
+  } finally {
+    await f.cleanup();
+  }
+});
+for (const returnA of [false, true])
+  test(`selection while unselected import is queued prevents its commit, return A=${returnA}`, async () => {
+    const f = await setup(async () => response);
+    let release!: () => void;
+    try {
+      (f.auth as unknown as { queue: Promise<unknown> }).queue = new Promise<void>((done) => {
+        release = done;
+      });
+      const pending = assert.rejects(f.auth.importCredentials(credentials()), {
+        code: 'cancelled',
+      });
+      f.auth.selectAccount({ ...who, accountId: '13' });
+      if (returnA) f.auth.selectAccount(who);
+      release();
+      await pending;
+      assert.equal(f.writes(), 0);
+    } finally {
+      release();
+      await f.cleanup();
+    }
+  });
+for (const source of ['cached', 'refreshed', 'import'] as const)
+  for (const action of ['switch', 'logout'] as const)
+    test(`${source} result does not publish after a post-result microtask ${action}`, async () => {
+      const f = await setup(async () => response);
+      let revocation: Promise<void> | undefined;
+      try {
+        await f.auth.importCredentials(credentials());
+        f.auth.selectAccount(who);
+        if (source === 'refreshed') f.time(150000);
+        const boundary = source === 'import' ? 'serial' : 'run';
+        const internals = f.auth as unknown as Record<
+          'run' | 'serial',
+          (...args: unknown[]) => Promise<unknown>
+        >;
+        const original = internals[boundary].bind(f.auth);
+        internals[boundary] = (...args) =>
+          original(...args).then((value) => {
+            internals[boundary] = original;
+            queueMicrotask(() => {
+              if (action === 'switch') f.auth.selectAccount({ ...who, accountId: '13' });
+              else {
+                revocation = f.auth.logout(who);
+                revocation.catch(() => {});
+              }
+            });
+            return value;
+          });
+        await assert.rejects(
+          source === 'import' ? f.auth.importCredentials(credentials()) : f.auth.access(who),
+          { code: 'cancelled' },
+        );
+        await revocation;
+      } finally {
+        await revocation;
+        await f.cleanup();
+      }
+    });
+for (const initiallySelected of [false, true])
+  test(`A to B to A never republishes prior generation, initially selected=${initiallySelected}`, async () => {
+    const h = held(),
+      f = await setup(h.transport);
+    try {
+      await f.auth.importCredentials(credentials());
+      if (initiallySelected) f.auth.selectAccount(who);
+      f.time(150000);
+      const pending = assert.rejects(f.auth.access(who), AuthError);
+      await h.started;
+      f.auth.selectAccount({ ...who, accountId: '13' });
+      f.auth.selectAccount(who);
+      h.resolve();
+      await pending;
+      await assert.rejects(f.auth.access(who), AuthError);
+      assert.equal(h.calls(), 1);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+test('restored unselected service retains A generation through flight cleanup and B to A publication gap', async () => {
+  const f = await setup(async () => response);
+  let restored: GithubAuth | undefined;
+  try {
+    await f.auth.importCredentials(credentials());
+    await f.auth.close();
+    restored = new GithubAuth(
+      new GithubVault(f.secrets, f.capability),
+      async () => response,
+      () => 100000,
+    );
+    const current = restored;
+    const internals = current as unknown as { flights: Map<string, unknown> };
+    const remove = internals.flights.delete.bind(internals.flights);
+    let crossed = false;
+    internals.flights.delete = (key) => {
+      const removed = remove(key);
+      queueMicrotask(() => {
+        crossed = true;
+        current.selectAccount({ ...who, accountId: '13' });
+        current.selectAccount(who);
+      });
+      return removed;
+    };
+    await assert.rejects(current.access(who), { code: 'cancelled' });
+    assert.equal(crossed, true);
+  } finally {
+    await restored?.close();
+    await f.cleanup();
   }
 });

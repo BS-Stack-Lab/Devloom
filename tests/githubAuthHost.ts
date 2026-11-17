@@ -138,6 +138,14 @@ export async function hostCases(
       auth.access({ ...fixtureIdentity, clientId: 'another-public' }),
       AuthError,
     );
+    const beforeSelection = JSON.stringify(await vault.load(fixtureIdentity));
+    auth.selectAccount(fixtureIdentity);
+    auth.selectAccount({ ...fixtureIdentity, accountId: '123457' });
+    await assert.rejects(auth.access(fixtureIdentity), { code: 'cancelled' });
+    await assert.rejects(auth.importCredentials(initial(nonce, now)), { code: 'cancelled' });
+    assert.ok(JSON.stringify(await vault.load(fixtureIdentity)) === beforeSelection);
+    auth.selectAccount(fixtureIdentity);
+    completed.push('native-selected-account-refuses-stale-access-and-import');
     await auth.reportedUnauthorized(fixtureIdentity);
     await assert.rejects(auth.access(fixtureIdentity), AuthError);
     completed.push('native-identity-client-account-isolation-local-revoke');
