@@ -21,7 +21,7 @@
     "test:commitState": "node scripts/runCommitState.mjs",
     "test:normalInstall": "node scripts/runNormalInstallation.mjs",
     "test:gitTransports": "node scripts/runGitTransports.mjs",
-    "test:githubAuthUnit": "pnpm run build && node --test dist/tests/githubIdentity.test.js dist/tests/githubVault.test.js dist/tests/githubAuth.test.js tests/githubAuthRunner.test.mjs",
+    "test:githubAuthUnit": "pnpm run build && node --test dist/tests/githubIdentity.test.js dist/tests/githubVault.test.js dist/tests/githubAuth.test.js dist/tests/githubRefresh.test.js tests/githubAuthRunner.test.mjs",
     "test:githubAuth": "node scripts/runGithubAuth.mjs"
   },
   "devDependencies": {
