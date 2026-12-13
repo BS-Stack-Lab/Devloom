@@ -30,17 +30,28 @@ test('exact patch audit is idempotent and rejects source, manifest and unknown-f
     git(['config', 'user.email', 'fixture@invalid.local']);
     writeFileSync(join(upstream, 'source.ts'), 'before\n');
     writeFileSync(join(upstream, 'other.ts'), 'untouched\n');
+    writeFileSync(join(upstream, 'auth.ts'), 'auth-before\n');
     git(['add', '.']);
     git(['commit', '-m', 'fixture']);
     const commit = git(['rev-parse', 'HEAD']).toString().trim();
     writeFileSync(join(upstream, 'source.ts'), 'after\n');
     const patch = git(['diff', '--', 'source.ts']);
     writeFileSync(join(patches, 'native.patch'), patch);
+    writeFileSync(join(upstream, 'auth.ts'), 'auth-after\n');
+    const authPatch = git(['diff', '--', 'auth.ts']);
+    writeFileSync(join(patches, 'auth.patch'), authPatch);
+    writeFileSync(join(upstream, 'auth.ts'), 'auth-before\n');
     writeFileSync(join(upstream, 'source.ts'), 'before\n');
     const manifest = {
       commit,
-      patches: [{ path: 'patches/localGit/native.patch', sha256: hash(patch) }],
-      files: [{ path: 'source.ts', before: hash('before\n'), after: hash('after\n') }],
+      patches: [
+        { path: 'patches/localGit/native.patch', sha256: hash(patch) },
+        { path: 'patches/localGit/auth.patch', sha256: hash(authPatch) },
+      ],
+      files: [
+        { path: 'source.ts', before: hash('before\n'), after: hash('after\n') },
+        { path: 'auth.ts', before: hash('auth-before\n'), after: hash('auth-after\n') },
+      ],
     };
     const manifestPath = join(patches, 'manifest.json');
     const save = () => writeFileSync(manifestPath, JSON.stringify(manifest));
@@ -49,6 +60,13 @@ test('exact patch audit is idempotent and rejects source, manifest and unknown-f
     const first = readFileSync(join(upstream, 'source.ts'));
     audit();
     assert.deepEqual(readFileSync(join(upstream, 'source.ts')), first);
+    assert.equal(readFileSync(join(upstream, 'auth.ts'), 'utf8'), 'auth-after\n');
+    writeFileSync(join(upstream, 'auth.ts'), 'auth-before\n');
+    assert.throws(audit, /Command failed/);
+    writeFileSync(join(upstream, 'auth.ts'), 'auth-after\n');
+    writeFileSync(join(patches, 'auth.patch'), 'corrupted');
+    assert.throws(audit, /Command failed/);
+    writeFileSync(join(patches, 'auth.patch'), authPatch);
     writeFileSync(join(upstream, 'source.ts'), 'drift\n');
     assert.throws(audit, /Command failed/);
     writeFileSync(join(upstream, 'source.ts'), 'after\n');

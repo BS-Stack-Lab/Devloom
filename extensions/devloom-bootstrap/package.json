@@ -29,6 +29,10 @@
       {
         "command": "devloom.diagnoseLocalGit",
         "title": "Devloom: Diagnose Local Git"
+      },
+      {
+        "command": "devloom.diagnoseGithubTokenStorage",
+        "title": "Devloom: Diagnose GitHub Token Storage"
       }
     ]
   },
