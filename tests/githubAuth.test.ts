@@ -447,3 +447,68 @@ test('restored unselected service retains A generation through flight cleanup an
     await f.cleanup();
   }
 });
+for (const action of ['logout', 'reportedUnauthorized'] as const)
+  test(`${action} accepted before close remains invalid after reopening`, async () => {
+    const f = await setup(async () => response);
+    let reopened: GithubAuth | undefined;
+    try {
+      await f.auth.importCredentials(credentials());
+      await Promise.all([f.auth[action](who), f.auth.close()]);
+      await assert.rejects(f.auth[action](who), { code: 'cancelled' });
+      reopened = new GithubAuth(
+        new GithubVault(f.secrets, f.capability),
+        async () => response,
+        () => 100000,
+      );
+      await assert.rejects(reopened.access(who), {
+        code: action === 'logout' ? 'signed-out' : 'reauth-required',
+      });
+      assert.equal(f.values.has(accountKey(who)), false);
+    } finally {
+      await reopened?.close();
+      await f.cleanup();
+    }
+  });
+for (const delay of ['queue', 'save', 'publication'] as const)
+  test(`refresh cannot publish a token expired during ${delay}`, async () => {
+    const h = held(),
+      f = await setup(h.transport);
+    let release: (() => void) | undefined;
+    try {
+      await f.auth.importCredentials(credentials());
+      f.time(150000);
+      const result = assert.rejects(f.auth.access(who), { code: 'reauth-required' });
+      await h.started;
+      const expire = () => f.time(271000);
+      if (delay === 'queue') {
+        (f.auth as unknown as { queue: Promise<void> }).queue = new Promise<void>((done) => {
+          release = done;
+        });
+      } else if (delay === 'save') {
+        const store = f.secrets.store;
+        f.secrets.store = async (key, value) => {
+          await store(key, value);
+          expire();
+        };
+      } else {
+        const { flights } = f.auth as unknown as { flights: Map<string, unknown> };
+        const remove = flights.delete.bind(flights);
+        flights.delete = (key) => {
+          expire();
+          return remove(key);
+        };
+      }
+      h.resolve({ ...response, expires_in: 120 });
+      if (delay === 'queue') {
+        await new Promise((done) => setImmediate(done));
+        expire();
+        release!();
+      }
+      await result;
+      assert.equal(h.calls(), 1);
+      assert.equal(f.writes(), delay === 'queue' ? 1 : 2);
+    } finally {
+      release?.();
+      await f.cleanup();
+    }
+  });

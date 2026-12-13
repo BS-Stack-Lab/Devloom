@@ -13,12 +13,14 @@ import {
 } from './githubIdentity';
 import { GithubVault } from './githubVault';
 import { githubRefresh, RefreshTransport, safeTransport } from './githubRefresh';
-interface Flight {
+interface RefreshState {
   controller: AbortController;
   generation: number;
   consumers: number;
   dispatched: boolean;
-  promise: Promise<string>;
+}
+interface Flight extends RefreshState {
+  promise: Promise<ActiveRecord>;
 }
 export class GithubAuth {
   private queue: Promise<unknown> = Promise.resolve();
@@ -95,29 +97,31 @@ export class GithubAuth {
     let flight = this.flights.get(key);
     if (flight?.controller.signal.aborted) return Promise.reject(new AuthError('reauth-required'));
     if (!flight) {
-      flight = {
+      const state = {
         controller: new AbortController(),
         generation: this.generation(key),
         consumers: 0,
         dispatched: false,
-        promise: Promise.resolve(''),
       };
-      const current = flight;
-      this.flights.set(key, current);
-      current.promise = this.run(who, key, current).finally(() => {
-        if (this.flights.get(key) === current) this.flights.delete(key);
+      const current: Flight = Object.assign(state, {
+        promise: this.run(who, key, state).finally(() => {
+          if (this.flights.get(key) === current) this.flights.delete(key);
+        }),
       });
+      flight = current;
+      this.flights.set(key, current);
       current.promise.catch(() => {});
     }
     const current = flight;
     current.consumers++;
     return new Promise((resolve, reject) => {
       let settled = false;
-      const finish = (error?: unknown, token?: string) => {
+      const finish = (error?: unknown, record?: ActiveRecord) => {
         if (settled) return;
         if (!error) {
           try {
             this.assertCurrent(key, current.generation);
+            if (!record || !usable(record, this.now())) fail();
           } catch (currentError) {
             error = currentError;
           }
@@ -126,7 +130,7 @@ export class GithubAuth {
         signal?.removeEventListener('abort', abort);
         current.consumers--;
         if (error) reject(safeError(error));
-        else resolve(token!);
+        else resolve(record!.accessToken);
       };
       const abort = () => {
         finish(new AuthError('cancelled'));
@@ -134,13 +138,13 @@ export class GithubAuth {
       };
       signal?.addEventListener('abort', abort, { once: true });
       current.promise.then(
-        (token) => finish(undefined, token),
+        (record) => finish(undefined, record),
         (error) => finish(error),
       );
       if (signal?.aborted) abort();
     });
   }
-  private async run(who: Identity, key: string, flight: Flight): Promise<string> {
+  private async run(who: Identity, key: string, flight: RefreshState): Promise<ActiveRecord> {
     const check = () => this.assertCurrent(key, flight.generation);
     let record: ActiveRecord;
     try {
@@ -160,22 +164,24 @@ export class GithubAuth {
       });
       if (!flight.dispatched) {
         check();
-        return record.accessToken;
+        return record;
       }
       const response = await this.dispatch(
         who,
         refreshable(record, this.now()),
         flight.controller.signal,
       );
+      const receivedAt = this.now();
       return await this.serial(async () => {
         check();
         await this.vault.verify();
         check();
-        const next = rotated(response, record, this.now());
+        const next = rotated(response, record, receivedAt);
         if (!usable(next, this.now())) fail();
         await this.vault.save(next, check, record.revision);
         check();
-        return next.accessToken;
+        if (!usable(next, this.now())) fail();
+        return next;
       });
     } catch (error) {
       if (flight.dispatched && this.generation(key) === flight.generation)
@@ -214,13 +220,11 @@ export class GithubAuth {
     return this.invalidate(value, 'reauth');
   }
   private invalidate(value: Identity, state: 'signed-out' | 'reauth'): Promise<void> {
+    if (this.closed) return Promise.reject(new AuthError('cancelled'));
     const who = identity(value);
     this.fence(accountKey(who));
     const revision = this.generation(accountKey(who)) + 1;
-    return this.serial(async () => {
-      if (this.closed) fail('cancelled');
-      await this.vault.remove(who, state, revision);
-    });
+    return this.serial(() => this.vault.remove(who, state, revision));
   }
   async close(): Promise<void> {
     this.closed = true;
